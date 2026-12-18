@@ -1206,7 +1206,7 @@ Request/response shapes match the `/api/lists` endpoints exactly.
 
 ## Custom DNS Records
 
-Local A / AAAA / CNAME overrides. Take priority over blocklist and upstream. Wildcards (`*.home.lan`) are supported. Written to `[[custom_records]]` in `config.toml`.
+Local A / AAAA / CNAME overrides. Take priority over blocklist and upstream. Wildcards (`*.home.lan`) are supported. A name with a record is answered locally for every type: a type it has no record for (an AAAA, HTTPS or SVCB query for an A-only name, say) gets NOERROR with no records, never the upstream's answer. A CNAME answers every type it doesn't have a direct record for. Written to `[[custom_records]]` in `config.toml`.
 
 Ferrite also has a hidden built-in panel record: `fe.te` resolves to `panel.ipv4` when configured, or to the detected local IPv4 address of the ferrite server. It is not returned by `GET /api/custom-records`; adding a manual `fe.te` custom record overrides the built-in answer. In Docker bridge mode, set `panel.ipv4` or `FERRITE_PANEL_IP` to the host/LAN IP because container interface auto-detection sees the container IP.
 

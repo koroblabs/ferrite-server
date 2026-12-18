@@ -9,6 +9,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinEncodable;
 use parking_lot::RwLock;
 
+use crate::handler::build_negative;
 use crate::query::LazyQuery;
 use crate::types::DnsResponse;
 use ferrite_core::config::CustomRecordConfig;
@@ -134,8 +135,15 @@ impl CustomRecords {
             .collect()
     }
 
-    /// Look up a domain + qtype and return a ready-to-send DNS response, or `None`.
-    /// Look `name` up among the configured and built-in records.
+    /// Look `name` up among the configured and built-in records, and the
+    /// lease names: a ready-to-send answer, or `None` when none of them has
+    /// the name.
+    ///
+    /// A name they have is theirs for every type: one without a record of the
+    /// type asked gets NODATA, never the upstream's records. An A record for
+    /// a name must not leave its AAAA, or an HTTPS record's address hints, to
+    /// the public DNS: a client would take those and go around the local
+    /// address (split-horizon DNS), as Pi-hole and AdGuard Home answer too.
     ///
     /// `name` must already be in the canonical form the DNS pipeline uses —
     /// lowercase, no trailing root dot — like the blocklist's `*_normalized`
@@ -146,24 +154,23 @@ impl CustomRecords {
     /// of queries match none, and they shouldn't pay for a decode to find out.
     pub fn lookup(&self, query: &LazyQuery, name: &str, qtype: u16) -> Option<DnsResponse> {
         let want_type = RecordType::from(qtype);
-
-        {
-            let records = self.records.read();
-            if let Some(record) = find_record(&records, name, want_type) {
-                return build_response(query.message()?, name, record);
+        // The first layer to have the name without the type: its TTL bounds
+        // the NODATA, if no later layer has the type.
+        let mut owned: Option<u32> = None;
+        for layer in [&self.records, &self.builtin_records, &self.lease_records] {
+            match find_record(&layer.read(), name, want_type) {
+                Found::Record(record) => return build_response(query.message()?, name, record),
+                Found::NameOnly { ttl } => {
+                    owned.get_or_insert(ttl);
+                }
+                Found::Nothing => {}
             }
         }
-
-        {
-            let builtin_records = self.builtin_records.read();
-            if let Some(record) = find_record(&builtin_records, name, want_type) {
-                return build_response(query.message()?, name, record);
-            }
-        }
-
-        let lease_records = self.lease_records.read();
-        let record = find_record(&lease_records, name, want_type)?;
-        build_response(query.message()?, name, record)
+        let ttl = owned?;
+        Some(DnsResponse {
+            bytes: Bytes::from(build_negative(query, ttl, ResponseCode::NoError)),
+            ttl,
+        })
     }
 }
 
@@ -222,36 +229,50 @@ fn parse_record(cfg: &CustomRecordConfig) -> Result<CustomRecord> {
     })
 }
 
+/// What one set of records has for a name and a type.
+enum Found<'a> {
+    /// The record to answer with.
+    Record(&'a CustomRecord),
+    /// The name, but no record of the type: NODATA, unless another set has it.
+    NameOnly {
+        ttl: u32,
+    },
+    Nothing,
+}
+
 fn find_record<'a>(
     records: &'a [CustomRecord],
     name_norm: &str,
     want_type: RecordType,
-) -> Option<&'a CustomRecord> {
-    let name_match = |r: &CustomRecord| {
-        if r.is_wildcard {
+) -> Found<'a> {
+    let mut cname = None;
+    let mut name_ttl = None;
+    for r in records {
+        let name_match = if r.is_wildcard {
             name_norm.ends_with(&r.wildcard_suffix) && name_norm != r.domain
         } else {
             name_norm == r.domain
+        };
+        if !name_match {
+            continue;
         }
-    };
-
-    // Prefer an exact qtype match (or any record for ANY queries).
-    if let Some(exact) = records
-        .iter()
-        .find(|r| name_match(r) && (r.record_type == want_type || want_type == RecordType::ANY))
-    {
-        return Some(exact);
+        // An exact qtype match (or any record for ANY queries) wins outright.
+        if r.record_type == want_type || want_type == RecordType::ANY {
+            return Found::Record(r);
+        }
+        if r.record_type == RecordType::CNAME {
+            cname.get_or_insert(r);
+        }
+        name_ttl.get_or_insert(r.ttl);
     }
-
     // Fall back to a CNAME only when no direct record of the queried type
     // exists, so an A/AAAA query isn't answered with a bare CNAME (cached under
     // the A/AAAA key) when a real address record was configured.
-    if want_type != RecordType::CNAME {
-        return records
-            .iter()
-            .find(|r| name_match(r) && r.record_type == RecordType::CNAME);
+    match (cname, name_ttl) {
+        (Some(cname), _) if want_type != RecordType::CNAME => Found::Record(cname),
+        (_, Some(ttl)) => Found::NameOnly { ttl },
+        _ => Found::Nothing,
     }
-    None
 }
 
 // ── Response building ─────────────────────────────────────────────────────────
@@ -433,6 +454,83 @@ mod tests {
             )
             .unwrap();
         assert_eq!(answer_type(&resp), RecordType::CNAME);
+    }
+
+    /// The answer to `name`/`qtype`, decoded.
+    fn ask(records: &CustomRecords, name: &str, qtype: RecordType) -> Option<Message> {
+        let raw = query(name, qtype);
+        let resp = records.lookup(&LazyQuery::new(&raw), name, u16::from(qtype))?;
+        Some(Message::from_bytes(&resp.bytes).unwrap())
+    }
+
+    /// NODATA: NOERROR, no records, and the SOA that bounds negative caching
+    /// at the record's TTL.
+    fn assert_nodata(msg: &Message, ttl: u32) {
+        assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+        assert!(msg.answers.is_empty(), "{:?}", msg.answers);
+        assert_eq!(msg.authorities.len(), 1);
+        assert_eq!(msg.authorities[0].record_type(), RecordType::SOA);
+        assert_eq!(msg.authorities[0].ttl, ttl);
+    }
+
+    #[test]
+    fn a_name_with_records_gets_nodata_for_the_types_it_lacks() {
+        let records = CustomRecords::new();
+        records
+            .add(&CustomRecordConfig {
+                ttl: 300,
+                ..cfg("*.example.test", "A", "192.168.1.100")
+            })
+            .unwrap();
+
+        let a = ask(&records, "music.example.test", RecordType::A).unwrap();
+        assert_eq!(a.answers.len(), 1);
+        for qtype in [
+            RecordType::AAAA,
+            RecordType::HTTPS,
+            RecordType::SVCB,
+            RecordType::MX,
+            RecordType::TXT,
+        ] {
+            let msg = ask(&records, "music.example.test", qtype).unwrap();
+            assert_nodata(&msg, 300);
+        }
+        // Names the record doesn't cover aren't answered here, any type.
+        assert!(ask(&records, "example.test", RecordType::AAAA).is_none());
+        assert!(ask(&records, "other.test", RecordType::AAAA).is_none());
+    }
+
+    #[test]
+    fn a_later_layers_record_of_the_type_beats_nodata() {
+        let records = CustomRecords::new();
+        records.add(&cfg("fe.te", "A", "192.168.1.20")).unwrap();
+        records.load_builtin(&[cfg("fe.te", "AAAA", "fd00::20")]);
+
+        let msg = ask(&records, "fe.te", RecordType::AAAA).unwrap();
+        assert_eq!(msg.answers[0].record_type(), RecordType::AAAA);
+        assert_nodata(&ask(&records, "fe.te", RecordType::HTTPS).unwrap(), 60);
+    }
+
+    #[test]
+    fn a_cname_still_answers_every_other_type() {
+        let records = CustomRecords::new();
+        records
+            .add(&cfg("cn.test", "CNAME", "target.test"))
+            .unwrap();
+        for qtype in [RecordType::AAAA, RecordType::HTTPS] {
+            let msg = ask(&records, "cn.test", qtype).unwrap();
+            assert_eq!(msg.answers[0].record_type(), RecordType::CNAME);
+        }
+    }
+
+    #[test]
+    fn lease_names_get_nodata_for_aaaa() {
+        let records = CustomRecords::new();
+        records.load_leases(
+            &[("laptop.lan".into(), "192.168.1.50".parse().unwrap())],
+            120,
+        );
+        assert_nodata(&ask(&records, "laptop.lan", RecordType::AAAA).unwrap(), 120);
     }
 
     #[test]

@@ -1644,3 +1644,43 @@ async fn a_device_carries_its_owners_profile_away_from_home() {
 
     cleanup_sqlite(&h.db_path);
 }
+
+/// A custom record's name is the record's for every type: with an A record
+/// only, AAAA, HTTPS and SVCB get NODATA, not the upstream's records, which
+/// would send a client around the local address (split-horizon DNS).
+#[tokio::test]
+async fn a_custom_records_name_gets_nodata_for_the_types_it_lacks() {
+    let h = Harness::new("dns-custom-nodata").await;
+    h.custom_records
+        .add(&CustomRecordConfig {
+            domain: "*.home.test".into(),
+            record_type: "A".into(),
+            value: "192.168.1.100".into(),
+            ttl: 300,
+        })
+        .unwrap();
+    let ctx = Arc::new(h.ctx());
+    let client = SocketAddr::from(([192, 0, 2, 10], 53_000));
+    for qtype in [RecordType::AAAA, RecordType::HTTPS, RecordType::SVCB] {
+        let raw = query("music.home.test", qtype).to_bytes().unwrap();
+        let Decision::Answer(bytes) = decide(&raw, client, &ctx) else {
+            panic!("{qtype}: answered locally, not sent upstream");
+        };
+        let msg = Message::from_bytes(&bytes).unwrap();
+        assert_eq!(msg.metadata.response_code, ResponseCode::NoError, "{qtype}");
+        assert!(msg.answers.is_empty(), "{qtype}: no records");
+        assert_eq!(msg.authorities[0].record_type(), RecordType::SOA, "{qtype}");
+    }
+    let raw = query("music.home.test", RecordType::A).to_bytes().unwrap();
+    let Decision::Answer(bytes) = decide(&raw, client, &ctx) else {
+        panic!("A: answered locally");
+    };
+    assert_eq!(Message::from_bytes(&bytes).unwrap().answers.len(), 1);
+    // A name the record doesn't cover goes on to the upstream, any type.
+    let raw = query("home.test", RecordType::AAAA).to_bytes().unwrap();
+    assert!(
+        !matches!(decide(&raw, client, &ctx), Decision::Answer(_)),
+        "the apex isn't covered"
+    );
+    cleanup_sqlite(&h.db_path);
+}

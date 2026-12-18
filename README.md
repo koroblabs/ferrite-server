@@ -354,7 +354,7 @@ from = "21:30"
 to = "07:00"
 ```
 
-**Custom records** (take priority over blocklist + upstream):
+**Custom records** (take priority over blocklist + upstream). A name with a record is answered locally for every type: one it has no record for gets an empty answer (NODATA), so an A-only `*.home.lan` never leaks the public AAAA or HTTPS records of the same name (split-horizon DNS):
 
 ```toml
 [[custom_records]]

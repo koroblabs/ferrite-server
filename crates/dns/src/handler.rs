@@ -847,7 +847,7 @@ fn build_blocked(query: &LazyQuery, qtype: u16, ttl: u32, answer: BlockAnswer) -
 
 /// A negative answer — NXDOMAIN, or NODATA when `rcode` is NOERROR — with the
 /// SOA that bounds the client's negative caching (see [`build_nxdomain`]).
-fn build_negative(query: &LazyQuery, ttl: u32, rcode: ResponseCode) -> Vec<u8> {
+pub(crate) fn build_negative(query: &LazyQuery, ttl: u32, rcode: ResponseCode) -> Vec<u8> {
     match negative_on_wire(query.raw(), ttl, rcode) {
         Some(bytes) => bytes,
         None => negative_encoded(query, ttl, rcode),
